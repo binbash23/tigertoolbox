@@ -1252,6 +1252,13 @@ BEGIN SET @hasIXsOUT = 1 END ELSE BEGIN SET @hasIXsOUT = 0 END'
 			, partitionNumber int
 			, is_done bit
 		);
+		/* 20261227 jens heine: indexes for the analysis loops (heap with approx. 340,000 rows caused a full scan in every iteration).
+		   - Clustered index on the key: UPDATE ... SET is_done = 1 WHERE objectID/indexID/partitionNumber becomes a seek.
+		   - Nonclustered index (is_done, type): SELECT TOP 1 / WHILE EXISTS find the next open row without reading finished rows.
+		     The clustering key is part of every nonclustered index, so the index covers the TOP 1 query.
+		   Created once on the empty table; TRUNCATE TABLE per database keeps the indexes. No filtered index, so no SET option dependency. */
+		CREATE CLUSTERED INDEX IX_ScanWorking_Key ON #tblIndexDefragScanWorking (objectID, indexID, partitionNumber);
+		CREATE NONCLUSTERED INDEX IX_ScanWorking_Open ON #tblIndexDefragScanWorking (is_done, [type]);
 
 		/* Find available processors*/	
 		SELECT @cpucount = COUNT(*)
@@ -1558,7 +1565,7 @@ CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN CHAR(10) + 'LEFT JOIN [' + 
 				-- Get rowstore indexes to work on
 				IF @debugMode = 1
 				RAISERROR('    Getting rowstore indexes...', 0, 42) WITH NOWAIT;
-				WHILE (SELECT COUNT(*) FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND [type] IN (1,2)) > 0
+				WHILE EXISTS (SELECT 1 FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND [type] IN (1,2)) -- 20261227 jens heine: EXISTS instead of COUNT(*) > 0
 				BEGIN
 					SELECT TOP 1 @objectID = objectID, @indexID = indexID, @partitionNumber = partitionNumber
 					FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND type IN (1,2)
@@ -1677,7 +1684,7 @@ CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN CHAR(10) + 'LEFT JOIN [' + 
 				RAISERROR('    Getting columnstore indexes...', 0, 42) WITH NOWAIT;
 				IF @sqlmajorver >= 12
 				BEGIN
-					WHILE (SELECT COUNT(*) FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND [type] IN (5,6)) > 0
+					WHILE EXISTS (SELECT 1 FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND [type] IN (5,6)) -- 20261227 jens heine: EXISTS instead of COUNT(*) > 0
 					BEGIN
 						SELECT TOP 1 @objectID = objectID, @indexID = indexID, @partitionNumber = partitionNumber
 						FROM #tblIndexDefragScanWorking WHERE is_done = 0 AND type IN (5,6)
