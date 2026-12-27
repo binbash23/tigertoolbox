@@ -451,6 +451,12 @@ GO
 
 ------------------------------------------------------------------------------------------------------------------------------		
 		
+IF OBJECT_ID(N'dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes
+    (prefix NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+END;
+GO
 IF OBJECTPROPERTY(OBJECT_ID('dbo.usp_AdaptiveIndexDefrag'), N'IsProcedure') = 1
 BEGIN
 	DROP PROCEDURE dbo.usp_AdaptiveIndexDefrag;
@@ -559,7 +565,9 @@ CREATE PROCEDURE dbo.usp_AdaptiveIndexDefrag
 		/* Lock timeout during index fragmentation analysis.
         -1 = wait indefinitely 
          0 = do not wait (default)
-        >0 = maximum wait time in milliseconds */	
+        >0 = maximum wait time in milliseconds */
+	, @table_exclude_stmt NVARCHAR(MAX) = NULL
+		/* Optional SELECT returning one column of exclusion prefixes; NULL = no exclusions. */
 AS
 /*
 usp_AdaptiveIndexDefrag.sql - pedro.lopes@microsoft.com (http://aka.ms/AID)
@@ -943,6 +951,55 @@ END'
 			END
 		END
 			
+		/* 20261227: Load prefix exclusions once per execution. The SELECT must return
+		   exactly one character-compatible column. NULL means no exclusions. */
+		CREATE TABLE #AID_TableExcludePrefixes (prefix NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+		IF NULLIF(LTRIM(RTRIM(@table_exclude_stmt)), N'') IS NOT NULL
+		BEGIN
+			CREATE TABLE #AID_TableExcludeRaw (prefix NVARCHAR(MAX) NULL);
+			BEGIN TRY
+				INSERT INTO #AID_TableExcludeRaw (prefix)
+				EXEC sys.sp_executesql @table_exclude_stmt;
+			END TRY
+			BEGIN CATCH
+				DECLARE @excludeError NVARCHAR(2048) = ERROR_MESSAGE();
+				RAISERROR('Failed to load exclusion prefixes: %s', 16, 1, @excludeError);
+				RETURN;
+			END CATCH;
+			IF EXISTS (SELECT 1 FROM #AID_TableExcludeRaw WHERE LEN(LTRIM(RTRIM(prefix))) > 256)
+			BEGIN
+				RAISERROR('Exclusion prefix exceeds 256 characters.', 16, 1);
+				RETURN;
+			END;
+			INSERT INTO #AID_TableExcludePrefixes (prefix)
+			SELECT DISTINCT CONVERT(NVARCHAR(256), LTRIM(RTRIM(prefix))) COLLATE DATABASE_DEFAULT
+			FROM #AID_TableExcludeRaw
+			WHERE NULLIF(LTRIM(RTRIM(prefix)), N'') IS NOT NULL;
+			DROP TABLE #AID_TableExcludeRaw;
+		END;
+		/* A changed prefix set invalidates a resumable scan. */
+		IF EXISTS (SELECT prefix FROM #AID_TableExcludePrefixes
+		           EXCEPT SELECT prefix FROM dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes)
+		   OR EXISTS (SELECT prefix FROM dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes
+		              EXCEPT SELECT prefix FROM #AID_TableExcludePrefixes)
+		BEGIN
+			SET @forceRescan = 1;
+			RAISERROR('Exclusion prefixes changed. Forcing rescan.', 0, 1) WITH NOWAIT;
+			BEGIN TRANSACTION;
+			DELETE FROM dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes;
+			INSERT INTO dbo.tbl_AdaptiveIndexDefrag_ExcludePrefixes(prefix)
+			SELECT prefix FROM #AID_TableExcludePrefixes;
+			COMMIT TRANSACTION;
+		END;
+		/* Remove matching items from a previous, resumable run as well. */
+		DELETE w FROM dbo.tbl_AdaptiveIndexDefrag_Working AS w
+		WHERE EXISTS (SELECT 1 FROM #AID_TableExcludePrefixes AS f
+		 WHERE LEFT(w.objectName, LEN(f.prefix)) = f.prefix
+		 OR LEFT(w.indexName, LEN(f.prefix)) = f.prefix);
+		DELETE w FROM dbo.tbl_AdaptiveIndexDefrag_Stats_Working AS w
+		WHERE EXISTS (SELECT 1 FROM #AID_TableExcludePrefixes AS f
+		 WHERE LEFT(w.objectName, LEN(f.prefix)) = f.prefix
+		 OR LEFT(w.statsName, LEN(f.prefix)) = f.prefix);
 		/* Check if database scope has changed, if rescan is not being forced */
 		IF @forceRescan = 0 AND @dbScope IS NOT NULL -- Specific scope was set
 		BEGIN
@@ -1144,7 +1201,7 @@ BEGIN SET @hasIXsOUT = 1 END ELSE BEGIN SET @hasIXsOUT = 0 END'
 				, @dealMaxPartitionSQL NVARCHAR(4000)
 				, @cpucount smallint
 				, @tblNameFQN NVARCHAR(1000)
-				, @TableScanSQL NVARCHAR(2000)
+				, @TableScanSQL NVARCHAR(MAX)
 				, @ixCntSource int
 				, @ixCntSourcesqlcmd NVARCHAR(1000)
 				, @ixCntSourcesqlcmdParams NVARCHAR(100)
@@ -1437,7 +1494,7 @@ INNER JOIN sys.partitions sp ON si.[object_id] = sp.[object_id] AND si.index_id 
 INNER JOIN sys.tables AS mst ON mst.[object_id] = si.[object_id]
 INNER JOIN sys.schemas AS t ON t.[schema_id] = mst.[schema_id]' +
 CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN CHAR(10) + 'LEFT JOIN [' + DB_NAME(@AID_dbID) + '].dbo.tbl_AdaptiveIndexDefrag_Exceptions AS ide ON ide.[dbID] = ' + CONVERT(NVARCHAR(10),@dbID) + ' AND ide.objectID = si.[object_id] AND ide.indexID = si.index_id' ELSE '' END +
-CHAR(10) + 'WHERE mst.is_ms_shipped = 0 ' + CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN 'AND (ide.exclusionMask & POWER(2, DATEPART(weekday, GETDATE())-1) = 0 OR ide.exclusionMask IS NULL)' ELSE '' END + '
+  CHAR(10) + 'WHERE mst.is_ms_shipped = 0 AND NOT EXISTS (SELECT 1 FROM #AID_TableExcludePrefixes f WHERE LEFT(mst.name COLLATE DATABASE_DEFAULT, LEN(f.prefix)) = f.prefix OR LEFT(si.name COLLATE DATABASE_DEFAULT, LEN(f.prefix)) = f.prefix) ' + CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN 'AND (ide.exclusionMask & POWER(2, DATEPART(weekday, GETDATE())-1) = 0 OR ide.exclusionMask IS NULL)' ELSE '' END + '
 	AND si.[object_id] NOT IN (SELECT sit.[object_id] FROM [' + DB_NAME(@dbID) + '].sys.internal_tables AS sit)' +
 		CASE WHEN @dbScope IS NOT NULL AND @tblName IS NOT NULL THEN '
 	AND t.name + ''.'' + mst.name = ''' + @tblName + ''';' ELSE ';' END
@@ -1744,7 +1801,7 @@ CASE WHEN @updateStatsWhere = 0 THEN 'LEFT JOIN' ELSE 'INNER JOIN' END + -- @upd
 ' sys.indexes AS si WITH (NOLOCK) ON ss.[object_id] = si.[object_id] and ss.name = si.name' +
 CASE WHEN @dbScope IS NULL AND @tblName IS NULL THEN CHAR(10) + CHAR(10) + 'LEFT JOIN [' + DB_NAME(@AID_dbID) + '].dbo.tbl_AdaptiveIndexDefrag_Exceptions AS ide ON ide.[dbID] = ' + CONVERT(NVARCHAR(10),@dbID) + ' AND ide.objectID = so.[object_id]' ELSE '' END +
 CASE WHEN ((@sqlmajorver = 12 AND @sqlbuild >= 5000) OR @sqlmajorver > 12) THEN CHAR(10) + 'CROSS APPLY sys.dm_db_stats_properties_internal(ss.[object_id], ss.stats_id) sp' ELSE '' END + 
-CHAR(10) + 'WHERE is_ms_shipped = 0 ' + CASE WHEN @sqlmajorver >= 12 THEN 'AND ss.is_temporary = 0' ELSE '' END + '
+  CHAR(10) + 'WHERE is_ms_shipped = 0 AND NOT EXISTS (SELECT 1 FROM #AID_TableExcludePrefixes f WHERE LEFT(so.name COLLATE DATABASE_DEFAULT, LEN(f.prefix)) = f.prefix OR LEFT(ss.name COLLATE DATABASE_DEFAULT, LEN(f.prefix)) = f.prefix) ' + CASE WHEN @sqlmajorver >= 12 THEN 'AND ss.is_temporary = 0' ELSE '' END + '
 	AND so.[object_id] NOT IN (SELECT sit.[object_id] FROM sys.internal_tables AS sit)
 	AND so.[type] IN (''U'',''V'')
 	AND (si.[type] IS NULL OR si.[type] NOT IN (5,6,7))' + -- Avoid error 35337
